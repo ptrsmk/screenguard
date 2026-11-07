@@ -15,11 +15,6 @@ use tokio::sync::{mpsc, Mutex};
 use crate::db::{AgentMode, Db};
 use crate::dbus::{SessionEvent, SessionUsageState, uid_counts_usage};
 use crate::enforcement::{evaluate_enforcement, execute_lock, forget_sign_out, handle_midnight, relock};
-
-/// The installer run by a remote update (`update_agent`, from the Update button or
-/// auto-update). It replaces the agent and tray, and puts the previous agent back
-/// if the new one doesn't stay up.
-const UPDATE_SCRIPT_URL: &str = "https://github.com/adambie/screenguard/releases/latest/download/install.sh";
 use crate::app_usage::{AppTracker, TrackedUser, SCAN_INTERVAL as APP_SCAN_INTERVAL};
 use crate::users::{diff_users, home_dirs, scan_local_users, users_to_map};
 use crate::web_filter::WebFilter;
@@ -186,6 +181,23 @@ pub struct HeartbeatLoop {
     app_notice_rx: Option<tokio::sync::mpsc::UnboundedReceiver<AppNotice>>,
     /// Login checks (#40) waiting for the server's answer about that user.
     pending_logins: HashMap<u32, Vec<tokio::sync::oneshot::Sender<EnforceAction>>>,
+    /// `owner/repo` that remote updates install from (agent.toml `update_repo`).
+    update_repo: String,
+}
+
+/// `systemd-run` arguments for a remote update from `repo`'s latest release.
+/// The repo reaches the shell as an environment variable, never as part of the
+/// script, and install.sh reads the same variable for its own downloads.
+fn update_command_args(repo: &str) -> Vec<String> {
+    vec![
+        "--no-block".into(),
+        "--collect".into(),
+        "--unit=screenguard-update".into(),
+        format!("--setenv=SCREENGUARD_REPO={repo}"),
+        "/bin/bash".into(),
+        "-c".into(),
+        r#"curl -fsSL "https://github.com/${SCREENGUARD_REPO}/releases/latest/download/install.sh" | bash -s -- --update"#.into(),
+    ]
 }
 
 impl HeartbeatLoop {
@@ -204,6 +216,7 @@ impl HeartbeatLoop {
         web_filter_available: bool,
         cloud_account: Option<String>,
         app_tracking: bool,
+        update_repo: String,
     ) -> Self {
         let (app_notice_tx, app_notice_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
@@ -237,6 +250,7 @@ impl HeartbeatLoop {
             app_notice_tx,
             app_notice_rx: Some(app_notice_rx),
             pending_logins: HashMap::new(),
+            update_repo,
         }
     }
 
@@ -1162,6 +1176,14 @@ impl HeartbeatLoop {
                 tracing::warn!("║  Downloading latest release from GitHub and          ║");
                 tracing::warn!("║  installing as root via install.sh --update          ║");
                 tracing::warn!("╚══════════════════════════════════════════════════════╝");
+                if !crate::config::is_valid_repo(&self.update_repo) {
+                    tracing::error!(
+                        "Not updating: update_repo {:?} in agent.toml is not an owner/repo name",
+                        self.update_repo
+                    );
+                    return Ok(());
+                }
+                tracing::warn!("Installing the latest release of {}", self.update_repo);
                 // A failed earlier run must not block this one: drop its unit if
                 // it is still loaded, and let this one be collected even if it fails.
                 let _ = tokio::process::Command::new("systemctl")
@@ -1171,13 +1193,7 @@ impl HeartbeatLoop {
                     .status()
                     .await;
                 match tokio::process::Command::new("systemd-run")
-                    .args([
-                        "--no-block",
-                        "--collect",
-                        "--unit=screenguard-update",
-                        "/bin/bash", "-c",
-                        &format!("curl -fsSL {UPDATE_SCRIPT_URL} | bash -s -- --update"),
-                    ])
+                    .args(update_command_args(&self.update_repo))
                     .spawn()
                 {
                     Ok(_) => tracing::warn!("Remote update script launched — agent will restart when complete"),
@@ -1669,6 +1685,7 @@ mod tests {
             false,
             None,
             true,
+            "adambie/screenguard".to_string(),
         );
         (hb, outbound_rx)
     }
@@ -1899,6 +1916,16 @@ mod tests {
             assert_eq!(hb.arm_lock(1000).await, restarts);
             assert!(!hb.arm_lock(1000).await, "only once");
         }
+    }
+
+    #[test]
+    fn update_command_passes_repo_as_env_not_script() {
+        let args = update_command_args("someone/screenguard");
+        assert!(args.contains(&"--setenv=SCREENGUARD_REPO=someone/screenguard".to_string()));
+        let script = args.last().unwrap();
+        assert!(!script.contains("someone"));
+        assert!(script.contains(r#""https://github.com/${SCREENGUARD_REPO}/releases/latest/download/install.sh""#));
+        assert!(script.ends_with("bash -s -- --update"));
     }
 }
 
